@@ -1,259 +1,360 @@
-CREATE DATABASE kofo_project
+-- E-Commerce Sales Analysis and Reporting
+-- SQL Server / T-SQL. Run setup separately, then import the CSV files
+-- before running the analytical queries. See README.md for instructions.
+-- All monetary amounts are in the dataset's unspecified currency.
+-- Revenue = recorded line total; product cost = quantity * unit_cost.
+-- Gross product profit excludes shipping, tax, fees and other overheads.
+-- All-order values include pending/cancelled orders; they are not realised revenue.
 
---Project Tasks and Key Requirements 
---1. Data Preparation and Setup 
---• Create the Database: Write SQL scripts to create the tables and relationships.
-CREATE DATABASE sql_capstone
+-- 1. Database setup (run on a fresh database; do not rerun CREATE TABLE
+-- against an existing populated database).
+IF DB_ID(N'sql_capstone') IS NULL
+    EXEC(N'CREATE DATABASE sql_capstone');
+GO
+USE sql_capstone;
+GO
 
-CREATE TABLE customers(
+CREATE TABLE dbo.customers (
     customer_id INT PRIMARY KEY,
-    customer_name VARCHAR (100)NOT NULL,
+    customer_name NVARCHAR(100) NOT NULL,
     age INT,
-    gender VARCHAR (10),
-    country VARCHAR (50),
-    email VARCHAR (100)UNIQUE,
+    gender NVARCHAR(10),
+    country NVARCHAR(100),
+    email NVARCHAR(255) UNIQUE,
     date_joined DATE
 );
-
-CREATE TABLE products(
+CREATE TABLE dbo.products (
     product_id INT PRIMARY KEY,
-    product_name VARCHAR(100) NOT NULL,
-    category VARCHAR(100),
-    sub_category  VARCHAR(100),
-    unit_price DECIMAL(10,2),
-    unit_cost DECIMAL(10,2)
+    product_name NVARCHAR(100) NOT NULL,
+    category NVARCHAR(100),
+    sub_category NVARCHAR(100),
+    unit_price DECIMAL(19,2),
+    unit_cost DECIMAL(19,2)
 );
-
-CREATE TABLE orders(
+CREATE TABLE dbo.orders (
     order_id INT PRIMARY KEY,
-    customer_id INT FOREIGN KEY (customer_id) REFERENCES customers(customer_id),
+    customer_id INT NOT NULL REFERENCES dbo.customers(customer_id),
     order_date DATE,
-    order_status VARCHAR(100),
-    payment_method VARCHAR(100),
-    shipping_address VARCHAR(100)
+    order_status NVARCHAR(100),
+    payment_method NVARCHAR(100),
+    shipping_address NVARCHAR(500)
 );
-
-CREATE TABLE order_items(
+CREATE TABLE dbo.order_items (
     order_item_id INT PRIMARY KEY,
-    order_id  INT FOREIGN KEY (order_id) REFERENCES orders(order_id),
-    product_id INT FOREIGN KEY (product_id) REFERENCES products(product_id),
+    order_id INT NOT NULL REFERENCES dbo.orders(order_id),
+    product_id INT NOT NULL REFERENCES dbo.products(product_id),
     quantity INT,
-    total_price INT
+    total_price DECIMAL(19,2)
 );
-
-
-CREATE TABLE transactions(
+CREATE TABLE dbo.transactions (
     transaction_id INT PRIMARY KEY,
-    order_id INT FOREIGN KEY (order_id) REFERENCES orders(order_id),
+    order_id INT NOT NULL REFERENCES dbo.orders(order_id),
     transaction_date DATE,
-    amount_paid INT,
-    payment_status VARCHAR(20)
+    amount_paid DECIMAL(19,2),
+    payment_status NVARCHAR(20)
+);
+GO
+
+-- STOP HERE until the five CSVs have been imported into their matching tables.
+-- Import customers and products first, then orders, then order_items
+-- and transactions. Use a CSV-aware importer that preserves quoted newlines
+-- in shipping_address and decimal amounts. If tables already exist, skip
+-- setup and check their column types before importing/running the queries.
+
+-- 2. Basic exploration
+SELECT 'customers' AS dataset, COUNT(*) AS record_count FROM dbo.customers
+UNION ALL SELECT 'products', COUNT(*) FROM dbo.products
+UNION ALL SELECT 'orders', COUNT(*) FROM dbo.orders
+UNION ALL SELECT 'order_items', COUNT(*) FROM dbo.order_items
+UNION ALL SELECT 'transactions', COUNT(*) FROM dbo.transactions;
+
+SELECT MIN(order_date) AS earliest_order_date,
+       MAX(order_date) AS latest_order_date
+FROM dbo.orders;
+
+-- All recorded order-line values, irrespective of order status.
+SELECT SUM(oi.total_price) AS recorded_order_value,
+       SUM(oi.quantity * p.unit_cost) AS product_cost,
+       SUM(oi.total_price - oi.quantity * p.unit_cost) AS gross_product_profit
+FROM dbo.order_items AS oi
+JOIN dbo.products AS p ON p.product_id = oi.product_id;
+
+-- 3. Customer analysis
+SELECT gender, COUNT(*) AS customer_count
+FROM dbo.customers GROUP BY gender ORDER BY customer_count DESC;
+SELECT country, COUNT(*) AS customer_count
+FROM dbo.customers GROUP BY country ORDER BY customer_count DESC;
+
+-- Age segments: average order count and recorded order value per registered
+-- customer, including customers with no orders (zero). All order statuses.
+;WITH order_values AS (
+    SELECT order_id, SUM(total_price) AS order_value
+    FROM dbo.order_items GROUP BY order_id
+), customer_totals AS (
+    SELECT c.customer_id,
+           CASE WHEN c.age IS NULL OR c.age < 0 THEN 'Unknown'
+                WHEN c.age < 18 THEN 'Under 18'
+                WHEN c.age <= 25 THEN '18-25'
+                WHEN c.age <= 35 THEN '26-35'
+                WHEN c.age <= 50 THEN '36-50'
+                ELSE '51+' END AS age_segment,
+           COUNT(o.order_id) AS order_count,
+           COALESCE(SUM(ov.order_value), 0) AS recorded_order_value
+    FROM dbo.customers AS c
+    LEFT JOIN dbo.orders AS o ON o.customer_id = c.customer_id
+    LEFT JOIN order_values AS ov ON ov.order_id = o.order_id
+    GROUP BY c.customer_id, c.age
+)
+SELECT age_segment, COUNT(*) AS customer_count,
+       AVG(CAST(order_count AS DECIMAL(19,4))) AS average_orders_per_customer,
+       AVG(recorded_order_value) AS average_order_value_per_customer
+FROM customer_totals GROUP BY age_segment ORDER BY age_segment;
+
+-- Top 10 customers by recorded order value (all statuses).
+SELECT TOP (10) c.customer_id,
+       SUM(oi.total_price) AS recorded_order_value,
+       COUNT(DISTINCT o.order_id) AS orders_with_items
+FROM dbo.customers AS c
+JOIN dbo.orders AS o ON o.customer_id = c.customer_id
+JOIN dbo.order_items AS oi ON oi.order_id = o.order_id
+GROUP BY c.customer_id
+ORDER BY recorded_order_value DESC, c.customer_id;
+
+-- Top 10 customers by order count, including orders without line items.
+SELECT TOP (10) customer_id, COUNT(*) AS order_count
+FROM dbo.orders GROUP BY customer_id
+ORDER BY order_count DESC, customer_id;
+
+-- 4. Product analysis (all order statuses unless otherwise specified)
+SELECT TOP (10) p.product_id, p.product_name,
+       SUM(oi.quantity) AS quantity_ordered,
+       SUM(oi.total_price) AS recorded_order_value
+FROM dbo.products AS p
+JOIN dbo.order_items AS oi ON oi.product_id = p.product_id
+GROUP BY p.product_id, p.product_name
+ORDER BY recorded_order_value DESC, p.product_id;
+
+SELECT TOP (10) p.product_id, p.product_name,
+       SUM(oi.quantity) AS quantity_ordered,
+       SUM(oi.total_price) AS recorded_order_value
+FROM dbo.products AS p
+JOIN dbo.order_items AS oi ON oi.product_id = p.product_id
+GROUP BY p.product_id, p.product_name
+ORDER BY quantity_ordered DESC, p.product_id;
+
+-- Category and sub-category totals, separately and jointly.
+SELECT p.category, p.sub_category,
+       SUM(oi.total_price) AS recorded_order_value,
+       SUM(oi.quantity) AS quantity_ordered,
+       SUM(oi.total_price - oi.quantity * p.unit_cost) AS gross_product_profit
+FROM dbo.products AS p
+JOIN dbo.order_items AS oi ON oi.product_id = p.product_id
+GROUP BY p.category, p.sub_category
+ORDER BY recorded_order_value DESC;
+
+SELECT p.category,
+       SUM(oi.total_price) AS recorded_order_value,
+       SUM(oi.quantity) AS quantity_ordered,
+       SUM(oi.total_price - oi.quantity * p.unit_cost) AS gross_product_profit
+FROM dbo.products AS p
+JOIN dbo.order_items AS oi ON oi.product_id = p.product_id
+GROUP BY p.category ORDER BY recorded_order_value DESC;
+
+-- Products without a completed-order sale during the six months ending
+-- on the latest order date in the dataset (not today's date).
+DECLARE @as_of_date DATE = (SELECT MAX(order_date) FROM dbo.orders);
+SELECT p.product_id, p.product_name
+FROM dbo.products AS p
+WHERE @as_of_date IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dbo.order_items AS oi
+      JOIN dbo.orders AS o ON o.order_id = oi.order_id
+      WHERE oi.product_id = p.product_id
+        AND o.order_status = 'Completed'
+        AND o.order_date BETWEEN DATEADD(MONTH, -6, @as_of_date) AND @as_of_date
+  )
+ORDER BY p.product_id;
+
+-- 5. Order analysis
+SELECT order_status, COUNT(*) AS order_count
+FROM dbo.orders GROUP BY order_status ORDER BY order_count DESC;
+
+SELECT payment_method, COUNT(*) AS order_count,
+       CAST(100.0 * COUNT(*) /
+            NULLIF(SUM(COUNT(*)) OVER (), 0) AS DECIMAL(9,2)) AS percentage_of_orders
+FROM dbo.orders GROUP BY payment_method ORDER BY order_count DESC;
+
+-- Aggregate lines to order level first, then group by calendar month.
+-- Includes orders without items in order counts, not in monetary totals.
+;WITH order_values AS (
+    SELECT order_id, SUM(total_price) AS order_value
+    FROM dbo.order_items GROUP BY order_id
+)
+SELECT DATEFROMPARTS(YEAR(o.order_date), MONTH(o.order_date), 1) AS month_start,
+       COUNT(*) AS order_count,
+       SUM(CASE WHEN o.order_status = 'Completed' THEN 1 ELSE 0 END) AS completed_order_count,
+       COALESCE(SUM(ov.order_value), 0) AS recorded_order_value,
+       SUM(CASE WHEN o.order_status = 'Completed' THEN COALESCE(ov.order_value, 0)
+                ELSE 0 END) AS completed_order_line_revenue
+FROM dbo.orders AS o
+LEFT JOIN order_values AS ov ON ov.order_id = o.order_id
+WHERE o.order_date IS NOT NULL
+GROUP BY DATEFROMPARTS(YEAR(o.order_date), MONTH(o.order_date), 1)
+ORDER BY month_start;
+
+-- 6. Revenue and gross product profit for completed orders with line items.
+SELECT SUM(oi.total_price) AS completed_order_line_revenue,
+       SUM(oi.quantity * p.unit_cost) AS product_cost,
+       SUM(oi.total_price - oi.quantity * p.unit_cost) AS gross_product_profit,
+       CAST(100.0 * SUM(oi.total_price - oi.quantity * p.unit_cost) /
+            NULLIF(SUM(oi.total_price), 0) AS DECIMAL(9,2)) AS gross_margin_pct
+FROM dbo.order_items AS oi
+JOIN dbo.orders AS o ON o.order_id = oi.order_id
+JOIN dbo.products AS p ON p.product_id = oi.product_id
+WHERE o.order_status = 'Completed';
+
+-- Gross margins at product, category and category/sub-category level;
+-- use completed order lines consistently.
+SELECT CASE WHEN GROUPING(p.product_id) = 0 THEN 'Product'
+            WHEN GROUPING(p.sub_category) = 0 THEN 'Sub-category'
+            ELSE 'Category' END AS analysis_level,
+       p.product_id, p.product_name, p.category, p.sub_category,
+       SUM(oi.total_price) AS revenue,
+       SUM(oi.total_price - oi.quantity * p.unit_cost) AS gross_product_profit,
+       CAST(100.0 * SUM(oi.total_price - oi.quantity * p.unit_cost) /
+            NULLIF(SUM(oi.total_price), 0) AS DECIMAL(9,2)) AS gross_margin_pct
+FROM dbo.products AS p
+JOIN dbo.order_items AS oi ON oi.product_id = p.product_id
+JOIN dbo.orders AS o ON o.order_id = oi.order_id
+WHERE o.order_status = 'Completed'
+GROUP BY GROUPING SETS (
+    (p.product_id, p.product_name, p.category, p.sub_category),
+    (p.category, p.sub_category), (p.category)
+)
+ORDER BY analysis_level, gross_margin_pct DESC;
+
+-- Top 5 completed orders by gross margin, grouped by order ID.
+SELECT TOP (5) o.order_id, o.order_date,
+       SUM(oi.total_price) AS revenue,
+       SUM(oi.total_price - oi.quantity * p.unit_cost) AS gross_product_profit,
+       CAST(100.0 * SUM(oi.total_price - oi.quantity * p.unit_cost) /
+            NULLIF(SUM(oi.total_price), 0) AS DECIMAL(9,2)) AS gross_margin_pct
+FROM dbo.orders AS o
+JOIN dbo.order_items AS oi ON oi.order_id = o.order_id
+JOIN dbo.products AS p ON p.product_id = oi.product_id
+WHERE o.order_status = 'Completed'
+GROUP BY o.order_id, o.order_date
+HAVING SUM(oi.total_price) > 0
+ORDER BY gross_margin_pct DESC, o.order_id;
+
+-- 7. Transaction analysis
+-- Pending transaction amount is not necessarily an unpaid balance.
+SELECT payment_status, COUNT(*) AS transaction_count,
+       SUM(amount_paid) AS recorded_transaction_amount
+FROM dbo.transactions GROUP BY payment_status
+ORDER BY transaction_count DESC;
+
+SELECT COALESCE(SUM(amount_paid), 0) AS recorded_pending_transaction_amount
+FROM dbo.transactions WHERE payment_status = 'Pending';
+
+-- Orders without matching transactions: investigate; do not infer payment failure.
+SELECT o.order_id, o.order_date, o.order_status
+FROM dbo.orders AS o
+WHERE NOT EXISTS (
+    SELECT 1 FROM dbo.transactions AS t WHERE t.order_id = o.order_id
+)
+ORDER BY o.order_id;
+
+SELECT COUNT(*) AS orders_without_transactions
+FROM dbo.orders AS o
+WHERE NOT EXISTS (
+    SELECT 1 FROM dbo.transactions AS t WHERE t.order_id = o.order_id
 );
 
---2. Basic Data Exploration 
---• Retrieve the total number of customers, products, orders, and transactions. 
+SELECT DATEFROMPARTS(YEAR(transaction_date), MONTH(transaction_date), 1) AS month_start,
+       COUNT(*) AS transaction_count,
+       SUM(amount_paid) AS recorded_transaction_amount,
+       AVG(amount_paid) AS average_transaction_amount
+FROM dbo.transactions
+WHERE transaction_date IS NOT NULL
+GROUP BY DATEFROMPARTS(YEAR(transaction_date), MONTH(transaction_date), 1)
+ORDER BY month_start;
 
-SELECT COUNT(*) FROM customers;
-SELECT COUNT(*) FROM products;
-SELECT COUNT(*) FROM orders;
-SELECT COUNT(*) FROM transactions
+-- 8. Customer repeat-order analysis
+-- All statuses. Two or more recorded orders are a repeat-order proxy,
+-- not a time-based retention measure or confirmed repeat purchases.
+;WITH customer_orders AS (
+    SELECT c.customer_id, COUNT(o.order_id) AS order_count
+    FROM dbo.customers AS c
+    LEFT JOIN dbo.orders AS o ON o.customer_id = c.customer_id
+    GROUP BY c.customer_id
+)
+SELECT COUNT(*) AS registered_customers,
+       SUM(CASE WHEN order_count >= 1 THEN 1 ELSE 0 END) AS ordering_customers,
+       SUM(CASE WHEN order_count >= 2 THEN 1 ELSE 0 END) AS repeat_order_customers,
+       CAST(100.0 * SUM(CASE WHEN order_count >= 2 THEN 1 ELSE 0 END) /
+            NULLIF(COUNT(*), 0) AS DECIMAL(9,2)) AS repeat_share_of_registered_pct,
+       CAST(100.0 * SUM(CASE WHEN order_count >= 2 THEN 1 ELSE 0 END) /
+            NULLIF(SUM(CASE WHEN order_count >= 1 THEN 1 ELSE 0 END), 0)
+            AS DECIMAL(9,2)) AS repeat_order_rate_among_ordering_customers_pct
+FROM customer_orders;
 
---• Find the earliest and latest order dates in the database.
+-- Repeat completed-order rate: customers with at least two completed orders
+-- divided by customers with at least one completed order.
+;WITH completed_customer_orders AS (
+    SELECT customer_id, COUNT(*) AS completed_order_count
+    FROM dbo.orders WHERE order_status = 'Completed'
+    GROUP BY customer_id
+)
+SELECT COUNT(*) AS customers_with_completed_orders,
+       COALESCE(SUM(CASE WHEN completed_order_count >= 2 THEN 1 ELSE 0 END), 0)
+           AS repeat_completed_order_customers,
+       CAST(100.0 * SUM(CASE WHEN completed_order_count >= 2 THEN 1 ELSE 0 END) /
+            NULLIF(COUNT(*), 0) AS DECIMAL(9,2)) AS repeat_completed_order_rate_pct
+FROM completed_customer_orders;
 
-SELECT MAX(order_date) AS [latest order date] , MIN(order_date) AS [earliest order date] FROM orders
+-- Customers purchasing from multiple distinct categories on completed orders.
+SELECT o.customer_id, COUNT(DISTINCT p.category) AS distinct_categories
+FROM dbo.orders AS o
+JOIN dbo.order_items AS oi ON oi.order_id = o.order_id
+JOIN dbo.products AS p ON p.product_id = oi.product_id
+WHERE o.order_status = 'Completed'
+GROUP BY o.customer_id
+HAVING COUNT(DISTINCT p.category) > 1
+ORDER BY distinct_categories DESC, o.customer_id;
 
---Calculate the total revenue, total cost, and profit for all orders.
+-- 9. Data quality checks
+SELECT o.order_id, o.order_status
+FROM dbo.orders AS o
+WHERE NOT EXISTS (
+    SELECT 1 FROM dbo.order_items AS oi WHERE oi.order_id = o.order_id
+)
+ORDER BY o.order_id;
 
-SELECT SUM(order_items.quantity* products.unit_price) AS [Total revenue],
-SUM(products.unit_cost * order_items.quantity) AS[Total cost],
-SUM(order_items.quantity*products.unit_price) - SUM(products.unit_cost * order_items.quantity) AS [Profit]
-FROM order_items
-JOIN products
-ON order_items.product_id= products.product_id
+SELECT COUNT(*) AS orders_without_items
+FROM dbo.orders AS o
+WHERE NOT EXISTS (
+    SELECT 1 FROM dbo.order_items AS oi WHERE oi.order_id = o.order_id
+);
 
---3. Customer Analysis 
---• Demographic Breakdown: Count of customers by gender and country. 
+SELECT COUNT(*) AS line_price_mismatches
+FROM dbo.order_items AS oi
+JOIN dbo.products AS p ON p.product_id = oi.product_id
+WHERE oi.total_price <> oi.quantity * p.unit_price
+   OR oi.total_price IS NULL OR oi.quantity IS NULL OR p.unit_price IS NULL;
 
-SELECT gender,count(gender) as [customers by gender]
-FROM customers 
-GROUP BY gender
-order by count(gender)
-
---Group customers into age segments (e.g., 18-25, 26-35, etc.) and find 
---the average order count and average spend per segment. 
-
-SELECT 
-CASE 
-        WHEN age <=25 THEN'18-25'
-        WHEN age <=35 THEN '26-35'
-        WHEN age <=50 THEN '36-50'
-        ELSE '50+'
-END AS Age_segments,
-COUNT(distinct orders.order_id) AS [average order count ],
-AVG(order_items.quantity*products.unit_price) AS [average spend per segment]
-FROM customers
-JOIN orders ON orders.order_id=orders.customer_id
-JOIN order_items on order_items.order_id = order_items.order_id
-JOIN products ON order_items.product_id = products.product_id
-GROUP BY age
-
-
-
---Top Customers: Identify the top 10 customers by total spend and by total orders placed. 
-
-SELECT TOP 10 customer_name,SUM(order_items.quantity*products.unit_price) AS [total spend],COUNT(order_date) AS [total order]
-FROM customers
-JOIN orders ON orders.customer_id= customers.customer_id
-JOIN order_items ON order_items.order_id=orders.order_id
-JOIN products ON order_items.product_id = products.product_id
-GROUP BY customer_name
-ORDER BY [total spend] DESC
-
---4. Product Analysis 
---• Top Products: List the top 10 products by total quantity sold and by revenue.
-
-SELECT TOP 10 product_name,SUM(quantity) AS [total quantity], 
-SUM(order_items.total_price) AS [revenue]
-FROM products
-JOIN order_items ON order_items.product_id= products.product_id
-GROUP BY product_name
-ORDER BY [revenue] DESC
-
---Product Category Analysis: Calculate total revenue, profit, and quantity sold by each product 
---category and sub-category. 
-
-SELECT category,sub_category,SUM(total_price)  AS [total revenue],
-SUM(total_price) - SUM(products.unit_cost * order_items.quantity) AS [profit]
-FROM products
-JOIN order_items ON order_items.product_id = products.product_id
-GROUP BY category,sub_category
-ORDER BY [total revenue] DESC
-
---Low-Performing Products: Identify products that have not been sold in the last 6 months.
-
-SELECT * FROM products
-WHERE product_id NOT IN(
-                         SELECT DISTINCT order_items.product_id 
-                         FROM order_items 
-                         JOIN orders ON order_items.order_id =orders.order_id
-                         WHERE order_date >=DATEADD(MONTH,-6,GETDATE())
-)                             
-                                            
---5. Order Analysis 
---• Order Status Summary: Count of orders by status (Completed, Pending, Canceled).
-
-SELECT count(*) AS [count of orders], order_status FROM orders
-GROUP BY order_status
-ORDER BY count(*)
-
---• Payment Methods Analysis: Count of orders by payment method, and percentage of total.
-
-SELECT 
-COUNT(order_id) AS [Count of orders],
-payment_status,
-(COUNT(order_id))*100.0 /SUM((COUNT(order_id)))*100.0 AS [percentage of total]
-FROM transactions
-GROUP BY payment_status
-
-
---Monthly Sales Trend: 
---Calculate total revenue and number of orders by month to identify sales trends. 
-
-SELECT SUM(total_price) AS [total revenue per month],
-COUNT(*) AS [number of orders per month], 
-DATENAME(MONTH,order_date) AS[month], DATENAME(YEAR,order_date) AS[year]
-FROM order_items
-JOIN orders 
-ON orders.order_id = order_items.order_id
-GROUP BY order_date
-ORDER BY SUM(total_price) DESC
-
---6. Revenue and Profit Analysis 
---• Total Revenue and Profit: Calculate overall revenue and profit for completed orders. 
-
-SELECT order_status,
-SUM(total_price) AS [overall revenue], 
-SUM(total_price) - SUM(products.unit_cost * order_items.quantity) AS [Profit]
-FROM order_items
-JOIN orders ON orders.order_id = order_items.order_id
-JOIN products ON products.product_id=order_items.product_id
-GROUP BY order_status
-HAVING order_status IN ('completed')
-
---Profit by Product: Calculate profit margins by product, product category, and sub-category.
-
-SELECT distinct product_name,category,sub_category,
-((SUM(products.unit_price *order_items.quantity) - SUM(products.unit_cost * order_items.quantity))/SUM(products.unit_price *order_items.quantity))*100.0 AS [profit margin]
-FROM products
-JOIN order_items 
-ON order_items.product_id = products.product_id
-GROUP BY product_name,category,sub_category
-ORDER BY [profit margin]DESC
-
---High-Profit Orders: Identify the top 5 orders with the highest profit margins.
-
-SELECT TOP 5 order_date, product_name,category,
-((SUM(total_price) - SUM(products.unit_cost * order_items.quantity))/SUM(total_price)) AS [profit margin]
-FROM products
-JOIN order_items 
-ON order_items.product_id = products.product_id
-JOIN orders 
-ON orders.order_id = order_items.order_id
-GROUP BY product_name,category,sub_category,total_price,unit_cost,quantity,order_date
-ORDER BY [profit margin]DESC
-
---7. Transaction Analysis 
---• Payment Status: Count transactions by payment status (Paid, Pending) and calculate the amount 
---of pending revenue. 
-
-SELECT COUNT(*) AS [Count transactions], payment_status FROM transactions
-GROUP BY payment_status
-ORDER BY COUNT(*)
-
-SELECT payment_status ,SUM(amount_paid) AS [pending revenue] 
-FROM transactions
-GROUP BY payment_status
-HAVING payment_status IN ('pending')
-ORDER BY SUM(amount_paid)
-
---Transaction Completeness: Identify orders that do not have matching transactions (potential 
---data issue). 
-
---Transaction Trends: Calculate total transactions and average transaction amount by month
-SELECT SUM(amount_paid) AS [total transactions],
-AVG(amount_paid) AS [average transaction],
-MONTH(transaction_date) AS [Month] 
-FROM transactions 
-GROUP BY transaction_date
-ORDER BY SUM(amount_paid) DESC
-
---8. Advanced Insights 
---• Customer Retention: Calculate the percentage of customers who placed more than one order.
-SELECT (COUNT(DISTINCT orders.customer_id)*100.0 /COUNT(*)) AS [Customer Retention Rate]
-FROM orders
-GROUP BY customer_id
-HAVING COUNT(order_id)> 1
-ORDER BY COUNT(order_id)DESC
-
---Repeat Purchase Rate: Calculate the repeat purchase rate for customers. 
-SELECT COUNT(*) AS [Repeat Purchase Rate],customer_name FROM orders
-JOIN customers ON customers.customer_id = orders.customer_id
-GROUP BY customer_name
-HAVING COUNT(*) > 1
-
---• Cross-Category Purchases: Identify customers who have purchased products from more than 
---one category. 
-
-SELECT COUNT(*) AS [Count of Purchases],customer_name,category FROM products
-JOIN order_items ON order_items.product_id = products.product_id
-JOIN orders ON orders.order_id =order_items.order_id
-JOIN customers ON customers.customer_id = orders.customer_id
-GROUP BY category,customer_name 
-HAVING COUNT(*) > 1
-
-
-SELECT * FROM customers
-SELECT * FROM products
-SELECT * FROM orders
-SELECT * FROM order_items
-SELECT * FROM transactions
+-- Referential checks (normally zero when foreign keys are enforced).
+SELECT 'orders_without_customer' AS check_name, COUNT(*) AS issue_count
+FROM dbo.orders AS o LEFT JOIN dbo.customers AS c ON c.customer_id = o.customer_id
+WHERE c.customer_id IS NULL
+UNION ALL
+SELECT 'items_without_order_or_product', COUNT(*)
+FROM dbo.order_items AS oi
+LEFT JOIN dbo.orders AS o ON o.order_id = oi.order_id
+LEFT JOIN dbo.products AS p ON p.product_id = oi.product_id
+WHERE o.order_id IS NULL OR p.product_id IS NULL
+UNION ALL
+SELECT 'transactions_without_order', COUNT(*)
+FROM dbo.transactions AS t LEFT JOIN dbo.orders AS o ON o.order_id = t.order_id
+WHERE o.order_id IS NULL;
